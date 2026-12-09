@@ -647,6 +647,78 @@ void vDcsInit( int adc_mask, int adc_freq_mask, int dac_mask, int dac_freq_mask)
     log_info("DCS Init completed\r\n");
 }
 
+BaseType_t xDcsInitChecked( int adc_mask, int adc_freq_mask, int dac_mask, int dac_freq_mask )
+{
+    uint8_t dcs;
+    int Freq;
+
+    for( dcs = XCVR_TRX_RX1_ADC; dcs <= XCVR_RO2_ADC; dcs++ )
+    {
+        if( CHECK_BIT( adc_mask, ( dcs - 1 ) ) == 0 )
+        {
+            if( xLa9310AdcDacPowerDown( dcs ) != pdPASS )
+            {
+                return pdFAIL;
+            }
+            continue;
+        }
+
+        Freq = ( CHECK_BIT( adc_freq_mask, ( dcs - 1 ) ) == Half_Freq ) ? Half_Freq : Full_Freq;
+        if( xLa9310ConfigAdcDacClock( dcs, Freq ) != pdPASS ||
+            xLa9310AdcDacPowerUp( dcs ) != pdPASS ||
+            xLa9310ResetAdcDac( dcs ) != pdPASS ||
+            xLa9310AdcDacOpModeCtrl( dcs, OPM_ENABLE ) != pdPASS ||
+            xLa9310AdcDacSetGateReady( dcs ) != pdPASS )
+        {
+            return pdFAIL;
+        }
+    }
+
+    if( dac_mask & 0x1 )
+    {
+        Freq = ( dac_freq_mask == Half_Freq ) ? Half_Freq : Full_Freq;
+        if( xLa9310ConfigAdcDacClock( XCVR_TRX_TX_DAC, Freq ) != pdPASS ||
+            xLa9310AdcDacPowerUp( XCVR_TRX_TX_DAC ) != pdPASS ||
+            xLa9310ResetAdcDac( XCVR_TRX_TX_DAC ) != pdPASS ||
+            xLa9310AdcDacOpModeCtrl( XCVR_TRX_TX_DAC, OPM_ENABLE ) != pdPASS ||
+            xLa9310AdcDacSetGateReady( XCVR_TRX_TX_DAC ) != pdPASS )
+        {
+            return pdFAIL;
+        }
+    }
+
+    return pdPASS;
+}
+
+BaseType_t xDcsQuiesceAll( void )
+{
+    uint8_t dcs;
+    BaseType_t ok = pdPASS;
+
+    if( xLa9310AdcDacOpModeCtrl( XCVR_TRX_TX_DAC, OPM_DISABLE ) != pdPASS )
+    {
+        ok = pdFAIL;
+    }
+    if( xLa9310AdcDacPowerDown( XCVR_TRX_TX_DAC ) != pdPASS )
+    {
+        ok = pdFAIL;
+    }
+
+    for( dcs = XCVR_TRX_RX1_ADC; dcs <= XCVR_RO2_ADC; dcs++ )
+    {
+        if( xLa9310AdcDacOpModeCtrl( dcs, OPM_DISABLE ) != pdPASS )
+        {
+            ok = pdFAIL;
+        }
+        if( xLa9310AdcDacPowerDown( dcs ) != pdPASS )
+        {
+            ok = pdFAIL;
+        }
+    }
+
+    return ok;
+}
+
 
 BaseType_t vLa9310DCSClockSwitch( LA9310XcvrDCS_t dcs,  DCSFreq_t freq )
 {

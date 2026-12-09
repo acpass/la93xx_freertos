@@ -19,6 +19,12 @@
 #define PRINTF        debug_printf
 #define PUTCHAR       debug_putchar
 
+#if defined(LA9310_NO_PCIE_RUNTIME) && (LA9310_NO_PCIE_RUNTIME != 0)
+#define log_err( ... )  PRINTF( __VA_ARGS__ )
+#define log_info( ... ) PRINTF( __VA_ARGS__ )
+#define log_dbg( ... )  do {} while( 0 )
+#define log_isr( ... )  do {} while( 0 )
+#else
 #define log_err( ... )                                             \
     do {                                                           \
         struct la9310_hif * pHif = pLa9310Info->pHif;              \
@@ -52,6 +58,7 @@
     }while( 0 )
 
 extern uint32_t ulMemLogIndex;
+#endif
 
 /*! @brief Error code for the debug console driver. */
 typedef enum _debug_console_status
@@ -114,6 +121,8 @@ int debug_putchar( int ch );
  */
 int debug_getchar( unsigned char * ch );
 
+#if !defined(LA9310_NO_PCIE_RUNTIME) || (LA9310_NO_PCIE_RUNTIME == 0)
 void vMemlogWrite( const uint8_t * pucData,
                    size_t xLength );
+#endif
 #endif /* __DEBUG_CONSOLE_H__ */

@@ -61,7 +61,11 @@ Set configCPU_CLOCK_HZ for 245760000
 #define configMAX_PRIORITIES              (5)
 #define configMINIMAL_STACK_SIZE          ((unsigned short)128)
 #define configISR_STACK_SIZE              (configMINIMAL_STACK_SIZE * 5)
+#ifdef LA9310_STRICT_VLINK
+#define configTOTAL_HEAP_SIZE             ((size_t)(12 * 1024))
+#else
 #define configTOTAL_HEAP_SIZE             ((size_t)(24 * 1024))
+#endif
 #define configMAX_TASK_NAME_LEN           (10)
 #define configUSE_TRACE_FACILITY          1
 #define configUSE_16_BIT_TICKS            0
@@ -77,7 +81,7 @@ Set configCPU_CLOCK_HZ for 245760000
 #define configGENERATE_RUN_TIME_STATS     0
 #define configUSE_TASK_NOTIFICATIONS	  1
 
-#ifdef LA9310_DFE_APP
+#if defined(LA9310_DFE_APP) || defined(LA9310_STRICT_VLINK)
 #undef configCHECK_FOR_STACK_OVERFLOW
 #define configCHECK_FOR_STACK_OVERFLOW    1
 #undef configUSE_MALLOC_FAILED_HOOK

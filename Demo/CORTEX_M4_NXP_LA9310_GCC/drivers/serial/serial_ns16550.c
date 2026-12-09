@@ -45,7 +45,7 @@ void vSerialWriteBlocking( NS16550_t xBase,
                            const uint8_t * pucData,
                            size_t xLength )
 {
-	#ifdef TURN_ON_HOST_MODE
+	#if defined(TURN_ON_HOST_MODE) && (!defined(LA9310_NO_PCIE_RUNTIME) || (LA9310_NO_PCIE_RUNTIME == 0))
         vMemlogWrite( pucData, xLength );
 	#endif
     while( xLength-- )
