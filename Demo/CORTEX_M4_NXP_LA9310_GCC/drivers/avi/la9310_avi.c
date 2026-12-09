@@ -13,7 +13,9 @@
 #include "semphr.h"
 
 struct avi_hndlr * pAviHndlr = NULL;
+#if !defined(LA9310_NO_PCIE_RUNTIME) || (LA9310_NO_PCIE_RUNTIME == 0)
 struct la9310_evt_hdlr VspaEvtHdlr;
+#endif
 void (* IntHndlr)( void ) = NULL;
 
 uint32_t uMailboxMonitorMask = VSPA_MBOX_MASK;
@@ -49,7 +51,7 @@ int iLa9310AviHostSendMboxToVspa( void * AviHndlr,
                                   uint32_t mbox_index )
 {
     struct vspa_regs * pVspaRegs = ( ( struct avi_hndlr * ) AviHndlr )->pVspaRegs;
-    struct la9310_stats * pStats = pLa9310Info->stats;
+    struct la9310_stats * pStats = ( pLa9310Info != NULL ) ? pLa9310Info->stats : NULL;
     struct avi_mbox Cm4Mbox;
     int retval = 0;
 
@@ -106,7 +108,7 @@ int iLa9310AviHostSendMboxToVspa( void * AviHndlr,
                                                    &Cm4Mbox, 0 ) )
             {
                 log_err( "ERR:%s: Cm4ToVspaQMbox0 Full\n\r", __func__ );
-                pStats->avi_err_queue_full++;
+                if( pStats != NULL ) { pStats->avi_err_queue_full++; }
                 retval = -1;
             }
         }
@@ -116,7 +118,7 @@ int iLa9310AviHostSendMboxToVspa( void * AviHndlr,
                                             &Cm4Mbox, 0 ) )
             {
                 log_err( "ERR:%s: Cm4ToVspaQMbox1 Full\n\r", __func__ );
-                pStats->avi_err_queue_full++;
+                if( pStats != NULL ) { pStats->avi_err_queue_full++; }
                 retval = -AVI_MBOX_NOT_AVAILABLE;
             }
         }
@@ -131,14 +133,14 @@ int iLa9310AviHostSendMboxToVspa( void * AviHndlr,
             OUT_32( &pVspaRegs->host_out_0_msb, mbox_msb );
             dmb();
             OUT_32( &pVspaRegs->host_out_0_lsb, mbox_lsb );
-            pStats->avi_cm4_mbox0_tx_cnt++;
+            if( pStats != NULL ) { pStats->avi_cm4_mbox0_tx_cnt++; }
         }
         else
         {
             OUT_32( &pVspaRegs->host_out_1_msb, mbox_msb );
             dmb();
             OUT_32( &pVspaRegs->host_out_1_lsb, mbox_lsb );
-            pStats->avi_cm4_mbox1_tx_cnt++;
+            if( pStats != NULL ) { pStats->avi_cm4_mbox1_tx_cnt++; }
         }
     }
 
@@ -162,7 +164,7 @@ int iLa9310AviHostRecvMboxFromVspa( void * AviHndlr,
                                     uint32_t mbox_index )
 {
     int retval = AVI_MBOX_RCV_FAIL;
-    struct la9310_stats * pStats = pLa9310Info->stats;
+    struct la9310_stats * pStats = ( pLa9310Info != NULL ) ? pLa9310Info->stats : NULL;
 
     log_dbg( "%s: In\n\r", __func__ );
 
@@ -194,7 +196,7 @@ int iLa9310AviHostRecvMboxFromVspa( void * AviHndlr,
         {
             log_dbg( "Rcvd VSPA MBOX[%d] msb_lsb %x_%x\n\r",
                      mbox_index, mbox->msb, mbox->lsb );
-            pStats->avi_cm4_mbox0_rx_cnt++;
+            if( pStats != NULL ) { pStats->avi_cm4_mbox0_rx_cnt++; }
             retval = 0;
         }
     }
@@ -208,7 +210,7 @@ int iLa9310AviHostRecvMboxFromVspa( void * AviHndlr,
         {
             log_dbg( "Rcvd VSPA MBOX[%d] msb_lsb %x_%x\n\r",
                      mbox_index, mbox->msb, mbox->lsb );
-            pStats->avi_cm4_mbox1_rx_cnt++;
+            if( pStats != NULL ) { pStats->avi_cm4_mbox1_rx_cnt++; }
             retval = 0;
         }
     }
@@ -319,7 +321,7 @@ void La9310VSPA_IRQRelayHandler( void )
 {
     struct vspa_regs * pVspaRegs = ( struct vspa_regs * ) pAviHndlr->pVspaRegs;
     uint32_t status;
-    struct la9310_stats * pStats = pLa9310Info->stats;
+    struct la9310_stats * pStats = ( pLa9310Info != NULL ) ? pLa9310Info->stats : NULL;
 
     log_isr( "ISR:%s: In\n\r", __func__ );
 
@@ -330,14 +332,14 @@ void La9310VSPA_IRQRelayHandler( void )
      * on Mailbox interrupts needs to be notified
      * */
     status = IN_32( &pVspaRegs->vspa_status );
-    pStats->avi_intr_raised++;
+    if( pStats != NULL ) { pStats->avi_intr_raised++; }
 
     /* Only DMA interrupts needs to be relayed to HOST */
     if( status & VSPA_MBOX_MASK )
     {
         /* Mailbox related interrupt, got some work
          */
-        pStats->avi_mbox_intr_raised++;
+        if( pStats != NULL ) { pStats->avi_mbox_intr_raised++; }
         log_isr( "ISR:%s: calling AviHndleMboxInterrupt\n\r", __func__ );
         AviHndleMboxInterrupt( pAviHndlr );
     }
@@ -361,6 +363,7 @@ void La9310VSPA_IRQHandler( void )
 }
 
 
+#if !defined(LA9310_NO_PCIE_RUNTIME) || (LA9310_NO_PCIE_RUNTIME == 0)
 static void vLa9310AviEvtMask( struct la9310_info * pLa9310Info,
                                la9310_irq_evt_bits_t evt_bit,
                                void * cookie )
@@ -376,6 +379,7 @@ static void vLa9310AviEvtUnmask( struct la9310_info * pLa9310Info,
     /* Enable VSPA interrupt handling */
     NVIC_EnableIRQ( IRQ_VSPA );
 }
+#endif
 
 unsigned int iLa9310AviVspaHwVer( void )
 {
@@ -445,12 +449,14 @@ int iLa9310AviConfig( void )
     /* Register Interrupt Handler */
     IntHndlr = La9310VSPA_IRQRelayHandler;
 
+#if !defined(LA9310_NO_PCIE_RUNTIME) || (LA9310_NO_PCIE_RUNTIME == 0)
     /* Initialize VSPA interrupt MSI handling */
     VspaEvtHdlr.type = LA9310_EVT_TYPE_VSPA;
     VspaEvtHdlr.mask = vLa9310AviEvtMask;
     VspaEvtHdlr.unmask = vLa9310AviEvtUnmask;
     VspaEvtHdlr.cookie = pLa9310Info;
     iLa9310RegisterEvt( pLa9310Info, IRQ_EVT_VSPA_BIT, &VspaEvtHdlr );
+#endif
 
     /* Create VSPA to CM4 queues */
     pAviHndlr->VspaToCm4QMbox0 = xQueueCreate( VSPA_CM4_Q_LEN,

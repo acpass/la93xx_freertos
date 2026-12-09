@@ -341,7 +341,7 @@ int dma_raw_transmit(struct vspa_dma_req *dr)
 
     counter = VSPA_DMA_MAX_COUNTER;
 
-    while (!(dma_comp_stat & DMA_COMP_STAT_SET)) {
+    while (!(dma_comp_stat & DMA_COMP_STAT_SET) && counter) {
         dma_comp_stat =
             IN_32( &pVspaRegs->dma_comp_stat );
         vUDelay(1000);
@@ -349,7 +349,7 @@ int dma_raw_transmit(struct vspa_dma_req *dr)
     }
 
 
-    if (!counter) {
+    if (!(dma_comp_stat & DMA_COMP_STAT_SET)) {
         log_info("Timeout Error in Raw transmit\r\n");
         goto error;
     }

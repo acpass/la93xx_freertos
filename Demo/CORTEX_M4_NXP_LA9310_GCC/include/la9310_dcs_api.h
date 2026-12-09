@@ -48,4 +48,7 @@ void vDcsInit( int adc_mask, int adc_freq_mask, int dac_mask, int dac_freq_mask)
  */
 BaseType_t vLa9310DCSClockSwitch( LA9310XcvrDCS_t dcs,  DCSFreq_t freq );
 
+BaseType_t xDcsInitChecked( int adc_mask, int adc_freq_mask, int dac_mask, int dac_freq_mask );
+BaseType_t xDcsQuiesceAll( void );
+
 #endif

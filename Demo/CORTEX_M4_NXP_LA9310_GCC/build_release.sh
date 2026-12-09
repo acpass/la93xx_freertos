@@ -11,19 +11,21 @@ build_variant="release"
 features=""
 build_flags=""
 file_name="la9310.bin"
+build_dir=""
 
 show_help()
 {
-       echo "Usage: ./$1 -t <target_model> -l <log_level> -b <build_variant> -m <boot_mode> -f <features> -n <file_name>"
-       echo "       target_model = {nlm, sdr, sdr_nxp, sdr_dfe, seeve, nmm, lime_sdr_micro}"
+       echo "Usage: ./$1 -t <target_model> -l <log_level> -b <build_variant> -m <boot_mode> -f <features> -n <file_name> [-o <build_dir>]"
+       echo "       target_model = {nlm, sdr, sdr_nxp, sdr_dfe, strict_vlink, seeve, nmm, lime_sdr_micro}"
        echo "       log_level = {err, info, dbg, isr, all}"
        echo "       build_variant = {debug, release}"
        echo "       boot_mode = {i2c, pcie}"
        echo "       features = { NA }"
        echo "       file_name = { la9310.bin, la9310_release.bin, etc}"
+       echo "       build_dir = optional out-of-tree CMake build directory"
 }
 
-while getopts "ht:l:b:m:c:f:n:" opt; do
+while getopts "ht:l:b:m:c:f:n:o:" opt; do
        case "$opt" in
                h)  show_help
                    exit 0
@@ -40,6 +42,8 @@ while getopts "ht:l:b:m:c:f:n:" opt; do
                        ;;
                n)  file_name="$OPTARG"
                        ;;
+               o)  build_dir="$OPTARG"
+                       ;;
        esac
 done
 shift $((OPTIND -1))
@@ -50,7 +54,7 @@ show_help
 exit 0
 fi
 
-if [ "$target_model" != "sdr" -a "$target_model" != "nlm" -a "$target_model" != "sdr_nxp" -a "$target_model" != "sdr_dfe"  -a "$target_model" != "seeve" -a "$target_model" != "lime_sdr_micro" ]
+if [ "$target_model" != "sdr" -a "$target_model" != "nlm" -a "$target_model" != "sdr_nxp" -a "$target_model" != "sdr_dfe" -a "$target_model" != "strict_vlink" -a "$target_model" != "seeve" -a "$target_model" != "lime_sdr_micro" ]
 then
 show_help
 exit 0
@@ -66,18 +70,34 @@ then
         build_flags+=$ENABLE_FEATURES;
 fi
 
-file="include/la9310_boot_mode.h"
-unlink $file
+SRC_DIR="$(pwd)"
+if [ -n "$build_dir" ]; then
+	mkdir -p "$build_dir/generated"
+	gen_dir="$build_dir/generated"
+	file="$gen_dir/la9310_boot_mode.h"
+	build_flags=" -DBOOT_MODE_GEN_DIR=$gen_dir $build_flags"
+else
+	build_dir="$SRC_DIR"
+	mkdir -p "$build_dir/generated"
+	gen_dir="$build_dir/generated"
+	file="$gen_dir/la9310_boot_mode.h"
+	build_flags=" -DBOOT_MODE_GEN_DIR=$gen_dir $build_flags"
+fi
 
-if [ "$boot_mode" = "pcie" ]
+if [ "$target_model" = "strict_vlink" ]
+then
+	echo "Build for Strict No-PCIe Virtual-Link Mode (LA9310_NO_PCIE_RUNTIME=1).."
+	build_flags=" -DSTRICT_VLINK=ON $build_flags"
+	echo "#define LA9310_STRICT_VLINK_BOOT 1" > "$file"
+elif [ "$boot_mode" = "pcie" ]
 then
 	echo "Build for PCIe Host Mode.."
-	build_flags=" -DTURN_ON_STANDALONE_MODE=OFF $build_flags"
-	echo "#define TURN_ON_HOST_MODE  1" > $file
+	build_flags=" -DTURN_ON_STANDALONE_MODE=OFF -DSTRICT_VLINK=OFF $build_flags"
+	echo "#define TURN_ON_HOST_MODE  1" > "$file"
 else
 	echo "Build for I2C Standalone Mode.."
-	build_flags=" -DTURN_ON_STANDALONE_MODE=ON $build_flags"
-	echo "#define TURN_ON_STANDALONE_MODE  1" > $file
+	build_flags=" -DTURN_ON_STANDALONE_MODE=ON -DSTRICT_VLINK=OFF $build_flags"
+	echo "#define TURN_ON_STANDALONE_MODE  1" > "$file"
 fi
 
 if [ "$target_model" = "sdr" ]
@@ -112,10 +132,14 @@ if [ "$LA9310_HOST_SW_UAPI" == "" ]; then
        echo "need to define LA9310_HOST_SW_UAPI"
        exit 0
 fi
+if [ -n "${BSP_ROOT:-}" ]; then
+	build_flags=" -DBSP_ROOT=$BSP_ROOT $build_flags"
+fi
 build_flags=" -DLA9310_HOST_SW_UAPI=$LA9310_HOST_SW_UAPI $build_flags"
 
 echo "#######################################################################################################################"
 echo "Building FreeRTOS Image for target_model=$target_model, log_level=$log_level build_variant=$build_variant boot_mode=$boot_mode features=$features#"
 echo "build_flags=$build_flags"
-cmake -DCMAKE_TOOLCHAIN_FILE="./armgcc.cmake" -G "Unix Makefiles" $build_flags -DCMAKE_BUILD_TYPE=$build_variant  .
-make -j4
+echo "build_dir=$build_dir"
+cmake -S "$SRC_DIR" -B "$build_dir" -DCMAKE_TOOLCHAIN_FILE="$SRC_DIR/armgcc.cmake" -G "Unix Makefiles" $build_flags -DCMAKE_BUILD_TYPE=$build_variant
+cmake --build "$build_dir" -j4

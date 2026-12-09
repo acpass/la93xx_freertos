@@ -26,7 +26,13 @@ void vSoCEnableUART( void )
 
 void vSocResetHandshake( void )
 {
-    uint32_t ulRstReady = 0, ulPbitCompletion, ulRcwCompletion;
+    ( void ) iSocResetHandshakeBounded( 0u );
+}
+
+int iSocResetHandshakeBounded( uint32_t ulMaxPolls )
+{
+    uint32_t ulRstReady = 0u, ulPbitCompletion, ulRcwCompletion;
+    uint32_t ulPolls = 0u;
 
     ulPbitCompletion = IN_32( ( uint32_t * ) PBI_COMPLETIONR );
     ulRcwCompletion = IN_32( ( uint32_t * ) RCW_COMPLETIONR );
@@ -45,9 +51,17 @@ void vSocResetHandshake( void )
     {
         ulRstReady = IN_32( ( uint32_t * ) RSTSR );
 
-        if( ( ulRstReady & 0x01 ) == RST_READY )
+        if( ( ulRstReady & 0x01u ) == RST_READY )
         {
-            break;
+            return 0;
+        }
+        if( ulMaxPolls != 0u )
+        {
+            ulPolls++;
+            if( ulPolls >= ulMaxPolls )
+            {
+                return -1;
+            }
         }
     } while( 1 );
 }

@@ -1,7 +1,7 @@
 #SPDX-License-Identifier: BSD-3-Clause
 #Copyright 2017-2026 NXP
 
-CMAKE_MINIMUM_REQUIRED (VERSION 3.5)
+CMAKE_MINIMUM_REQUIRED (VERSION 3.16)
 INCLUDE(CMakeDependentOption)
 
 # CROSS COMPILER SETTING
@@ -31,7 +31,10 @@ SET(LA9310_COMMON_HEADERS ${ProjDirPath}/../../common_headers)
 SET(LIMESUITENG ${ProjDirPath}/../../../LimeSuiteNG)
 
 # RELEASE LINK FILE
-if(TURN_ON_STANDALONE_MODE)
+if(STRICT_VLINK)
+       set(CMAKE_EXE_LINKER_FLAGS_RELEASE "${CMAKE_EXE_LINKER_FLAGS_RELEASE} -T${ProjDirPath}/platform/ARM_CM4/la9310_strict_vlink.ld  -static -nostartfiles -Wl,--fatal-warnings")
+       set(CMAKE_EXE_LINKER_FLAGS_DEBUG "${CMAKE_EXE_LINKER_FLAGS_DEBUG} -T${ProjDirPath}/platform/ARM_CM4/la9310_strict_vlink.ld  -static -nostartfiles -Wl,--fatal-warnings")
+elseif(TURN_ON_STANDALONE_MODE)
        set(CMAKE_EXE_LINKER_FLAGS_RELEASE "${CMAKE_EXE_LINKER_FLAGS_RELEASE} -T${ProjDirPath}/platform/ARM_CM4/la9310_standalone_i2c_mode.ld  -static")
 else()
        set(CMAKE_EXE_LINKER_FLAGS_RELEASE "${CMAKE_EXE_LINKER_FLAGS_RELEASE} -T${ProjDirPath}/platform/ARM_CM4/la9310_host_pcie_mode.ld  -static")
@@ -63,7 +66,9 @@ add_compile_definitions(LA9310_SYS_CLK_FREQ=${LA9310_SYS_CLK_FREQ})
 message(STATUS "LA9310 system clock: ${LA9310_SYS_CLK_FREQ}")
 
 #Enable/Disable command line
-if(SDR_DFE)
+if(STRICT_VLINK)
+	SET(LA9310_TURN_ON_COMMAND_LINE OFF)
+elseif(SDR_DFE)
 	SET(LA9310_1SEC_PPS ON)
 	SET(LA9310_CONSECUTIVE_S_SLOTS ON)
 else()
@@ -81,10 +86,16 @@ if(BOARD_LIME_SDR_MICRO)
 endif()
 
 # Enable/Disable RFIC driver
-if(SDR_DFE)
+if(STRICT_VLINK OR SDR_DFE)
 	SET(RFIC OFF)
 else()
 	SET(RFIC ON)
+endif()
+if(STRICT_VLINK)
+	SET(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -DLA9310_STRICT_VLINK=1 -DLA9310_NO_PCIE_RUNTIME=1")
+	if(NOT DEFINED BSP_ROOT OR "${BSP_ROOT}" STREQUAL "")
+		SET(BSP_ROOT "${ProjDirPath}/../../../../bsp")
+	endif()
 endif()
 if(BOARD_LIME_SDR_MICRO)
         SET(RFIC OFF)
@@ -127,6 +138,9 @@ endif()
 # CXX MACRO
 
 # INCLUDE_DIRECTORIES
+if(DEFINED BOOT_MODE_GEN_DIR AND NOT "${BOOT_MODE_GEN_DIR}" STREQUAL "")
+    INCLUDE_DIRECTORIES(BEFORE "${BOOT_MODE_GEN_DIR}")
+endif()
     INCLUDE_DIRECTORIES(${ProjDirPath}/../../FreeRTOS-Kernel/portable/GCC/ARM_CM4)
     INCLUDE_DIRECTORIES(${ProjDirPath}/../../FreeRTOS-Kernel/include)
     INCLUDE_DIRECTORIES(${ProjDirPath}/include)
@@ -156,8 +170,41 @@ if(BOARD_LIME_SDR_MICRO)
     INCLUDE_DIRECTORIES(${LIMESUITENG}/embedded/include/)
     INCLUDE_DIRECTORIES(${LIMESUITENG}/embedded/)
 endif()
+if(STRICT_VLINK)
+    include("${BSP_ROOT}/firmware/la9310/m4_freertos/m4_runtime_sources.cmake")
+    INCLUDE_DIRECTORIES(${BSP_ROOT}/protocol/include)
+    INCLUDE_DIRECTORIES(${LA9310_M4_RUNTIME_INCLUDE_DIRS})
+endif()
  
-if(TURN_ON_STANDALONE_MODE)
+if(STRICT_VLINK)
+SET(LA9310_SOURCES
+    "${ProjDirPath}/../../FreeRTOS-Kernel/portable/GCC/ARM_CM4/port.c"
+    "${ProjDirPath}/../../FreeRTOS-Kernel/portable/MemMang/heap_2.c"
+    "${ProjDirPath}/../../FreeRTOS-Kernel/list.c"
+    "${ProjDirPath}/../../FreeRTOS-Kernel/queue.c"
+    "${ProjDirPath}/../../FreeRTOS-Kernel/tasks.c"
+    "${ProjDirPath}/../../FreeRTOS-Kernel/timers.c"
+    "${ProjDirPath}/drivers/serial/debug_console.c"
+    "${ProjDirPath}/drivers/serial/print_scan.c"
+    "${ProjDirPath}/drivers/serial/serial_ns16550.c"
+    "${ProjDirPath}/platform/ARM_CM4/soc.c"
+    "${ProjDirPath}/platform/ARM_CM4/start.S"
+    "${ProjDirPath}/platform/ARM_CM4/exceptions.c"
+    "${ProjDirPath}/drivers/avi/la9310_avi.c"
+    "${ProjDirPath}/drivers/misc/la9310_gpio.c"
+    "${ProjDirPath}/drivers/misc/la9310_pinmux.c"
+    "${ProjDirPath}/drivers/phy_timer/phytimer.c"
+    "${ProjDirPath}/utils/delay.c"
+    "${ProjDirPath}/strict_vlink_main.c"
+    ${LA9310_M4_PROTO_SOURCES}
+    ${LA9310_M4_RUNTIME_SOURCES}
+  )
+  set_source_files_properties(
+    ${LA9310_M4_PROTO_SOURCES}
+    ${LA9310_M4_RUNTIME_SOURCES}
+    PROPERTIES COMPILE_OPTIONS "-std=c99;-Wall;-Wextra;-Werror"
+  )
+elseif(TURN_ON_STANDALONE_MODE)
 SET(LA9310_SOURCES
     "${ProjDirPath}/../../FreeRTOS-Kernel/portable/GCC/ARM_CM4/port.c"
     "${ProjDirPath}/../../FreeRTOS-Kernel/portable/MemMang/heap_2.c"
@@ -315,8 +362,8 @@ TARGET_LINK_LIBRARIES(la9310 nosys)
 TARGET_LINK_LIBRARIES(la9310 -Wl,--end-group)
 
 # MAP FILE
-SET(CMAKE_EXE_LINKER_FLAGS_DEBUG "${CMAKE_EXE_LINKER_FLAGS_DEBUG}  -Xlinker -Map=debug/la9310.map")
-SET(CMAKE_EXE_LINKER_FLAGS_RELEASE "${CMAKE_EXE_LINKER_FLAGS_RELEASE}  -Xlinker -Map=release/la9310.map")
+SET(CMAKE_EXE_LINKER_FLAGS_DEBUG "${CMAKE_EXE_LINKER_FLAGS_DEBUG}  -Xlinker -Map=${PROJECT_BINARY_DIR}/debug/la9310.map")
+SET(CMAKE_EXE_LINKER_FLAGS_RELEASE "${CMAKE_EXE_LINKER_FLAGS_RELEASE}  -Xlinker -Map=${PROJECT_BINARY_DIR}/release/la9310.map")
 
 # BIN AND HEX
 ADD_CUSTOM_COMMAND(TARGET la9310 POST_BUILD COMMAND ${CMAKE_OBJCOPY} -Oihex ${EXECUTABLE_OUTPUT_PATH}/la9310.elf ${EXECUTABLE_OUTPUT_PATH}/la9310.hex)
