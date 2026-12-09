@@ -35,6 +35,8 @@
 #include "m4_om_agent.h"
 #include "m4_proto_core.h"
 #include "m4_rtx_ctrl.h"
+#include "m4_no_pcie_policy.h"
+#include "m4_vspa_phy_bridge.h"
 
 #if !defined(LA9310_NO_PCIE_RUNTIME) || (LA9310_NO_PCIE_RUNTIME != 1)
 #error "strict_vlink_main.c requires LA9310_NO_PCIE_RUNTIME=1"
@@ -47,6 +49,13 @@
 #define STRICT_VLINK_DEFAULT_ADC_MASK 0x0Fu
 #define STRICT_VLINK_DEFAULT_DAC_MASK 0x01u
 #define STRICT_VLINK_RSTSR_MAX_POLLS 10000000u
+#define STRICT_VSPA_BOOT_TIMEOUT_MS 200u
+#define STRICT_VSPA_STOP_TIMEOUT_MS 10u
+#define STRICT_VSPA_BOOT_QUIESCE_MAX_POLLS 100000u
+#define STRICT_VSPA_OUT1_FULL (1u << 1u)
+#define STRICT_VSPA_IN1_VALID (1u << 3u)
+#define STRICT_VSPA_RESET (1u << 16u)
+#define STRICT_VSPA_CTRL_CLEAR 0x000100FFu
 
 extern uint32_t __bss_start__[];
 extern uint32_t __bss_end__[];
@@ -83,6 +92,7 @@ typedef struct {
     m4_proto_ctx_t proto;
     m4_om_agent_t om;
     m4_rtx_ctrl_t rtx;
+    m4_vspa_phy_bridge_t vspa_bridge;
     m4_rtx_hw_ops_t rtx_ops;
     m4_vlink_hooks_t vlink_hooks;
     uint32_t m4_flags;
@@ -226,37 +236,34 @@ static int strict_rtx_init_phytimer(void * hw_ctx)
     vPhyTimerReset();
     vPhyTimerEnable(PHY_TMR_DIVISOR);
     vPhyTimerComparatorForce(PHY_TIMER_COMP_R01, ePhyTimerComparatorOut1);
+    vPhyTimerComparatorForce(PHY_TIMER_COMP_CH1_RX_ALLOWED, ePhyTimerComparatorOut1);
+    vPhyTimerComparatorForce(PHY_TIMER_COMP_CH3_RX_ALLOWED, ePhyTimerComparatorOut1);
+    vPhyTimerComparatorForce(PHY_TIMER_COMP_CH4_RX_ALLOWED, ePhyTimerComparatorOut1);
+    vPhyTimerComparatorForce(PHY_TIMER_COMP_CH5_TX_ALLOWED, ePhyTimerComparatorOut1);
     return 0;
 }
 
-static int strict_rtx_init_avi(void * hw_ctx)
+static void strict_vspa_read_quiesce_snap(void *hw_ctx, m4_vspa_hw_quiesce_snap_t *snap)
 {
+    struct vspa_regs *regs = (struct vspa_regs *)VSPA_BASE_ADDR;
+
     (void)hw_ctx;
-    /* AVI queues/mutexes are allocated once at boot; skip re-init on PM resume (zero post-init heap). */
-    if (iLa9310AviHandle() != NULL) {
-        return 0;
-    }
-    if (iLa9310AviInit() == NULL) {
-        return -1;
-    }
-    return iLa9310AviConfig();
+    snap->vspa_status = IN_32(&regs->vspa_status);
+    snap->vcpu_ctrl = IN_32(&regs->vcpu_ctrl);
+    snap->vspa_irqen = IN_32(&regs->vspa_irqen);
+    snap->ext_go_ena = IN_32(&regs->ext_go_ena);
+    snap->axislv_goen0 = IN_32(&regs->axislv_goen0);
+    snap->axislv_goen1 = IN_32(&regs->axislv_goen1);
+    snap->dma_stat_abort = IN_32(&regs->dma_stat_abort);
+    snap->dma_xrun_stat = IN_32(&regs->dma_xrun_stat);
+    snap->dma_go_stat = IN_32(&regs->dma_go_stat);
 }
 
-static int strict_rtx_verify_vspa_quiescent(void * hw_ctx)
+static int strict_rtx_verify_vspa_quiescent(void *hw_ctx)
 {
-    struct vspa_regs * pVspaRegs = (struct vspa_regs *)VSPA_BASE_ADDR;
-    uint32_t vcpu_ctrl;
-    uint32_t dma_go;
-
-    (void)hw_ctx;
-    /* P1-B guarantee: keep VSPA IRQ disabled and verify VCPU/DMA remain quiescent. */
-    NVIC_DisableIRQ(IRQ_VSPA);
-    OUT_32(&pVspaRegs->vspa_irqen, 0u);
-    dsb();
-
-    vcpu_ctrl = IN_32(&pVspaRegs->vcpu_ctrl);
-    dma_go = IN_32(&pVspaRegs->dma_go_stat);
-    return ((vcpu_ctrl & 0x1u) == 0u && dma_go == 0u) ? 1 : 0;
+    m4_vspa_hw_quiesce_snap_t snap;
+    strict_vspa_read_quiesce_snap(hw_ctx, &snap);
+    return m4_rtx_vspa_hw_is_quiescent(&snap);
 }
 
 static int strict_rtx_quiesce_rf(void * hw_ctx)
@@ -271,19 +278,227 @@ static int strict_rtx_quiesce_rf(void * hw_ctx)
     return (dcs_ok != 0) ? 0 : -1;
 }
 
+static int strict_rtx_set_axiq_loopback(void *hw_ctx, int enable)
+{
+    (void)hw_ctx;
+    vAxiqLoopbackSet(enable != 0, enable != 0 ? SET_AXIQ_LOOPBACK_MASK_ALL : 0u);
+    dsb();
+    return 0;
+}
+
+static int strict_vspa_mbox1_try_recv(void *hw_ctx, uint32_t *msb, uint32_t *lsb)
+{
+    struct vspa_regs *regs = (struct vspa_regs *)VSPA_BASE_ADDR;
+    (void)hw_ctx;
+    if (!(IN_32(&regs->host_mbox_status) & STRICT_VSPA_IN1_VALID)) {
+        return 0;
+    }
+    *msb = IN_32(&regs->host_in_1_msb);
+    *lsb = IN_32(&regs->host_in_1_lsb);
+    OUT_32(&regs->vspa_status, VSPA_MBOX1_STATUS);
+    dsb();
+    return 1;
+}
+
+static int strict_vspa_mbox1_send(void *hw_ctx, uint32_t msb, uint32_t lsb)
+{
+    struct vspa_regs *regs = (struct vspa_regs *)VSPA_BASE_ADDR;
+    (void)hw_ctx;
+    if (IN_32(&regs->host_mbox_status) & STRICT_VSPA_OUT1_FULL) {
+        return -1;
+    }
+    OUT_32(&regs->host_out_1_msb, msb);
+    dmb();
+    OUT_32(&regs->host_out_1_lsb, lsb);
+    dsb();
+    return 0;
+}
+
+static int strict_rtx_start_vspa(void *hw_ctx)
+{
+    struct vspa_regs *regs = (struct vspa_regs *)VSPA_BASE_ADDR;
+    uint32_t msb, lsb;
+    NVIC_DisableIRQ(IRQ_VSPA);
+    OUT_32(&regs->vspa_irqen, 0u);
+    (void)strict_vspa_mbox1_try_recv(hw_ctx, &msb, &lsb);
+    OUT_32(&regs->vspa_status, VSPA_MBOX_MASK);
+    OUT_32(&regs->vcpu_ctrl, (IN_32(&regs->vcpu_ctrl) & ~STRICT_VSPA_CTRL_CLEAR) | M4_VSPA_CTRL_HOST_GO);
+    dsb();
+    return 0;
+}
+
+static int strict_rtx_wait_vspa_boot_mbox1(void *hw_ctx, uint32_t *msb, uint32_t *lsb,
+                                           uint32_t timeout_ms)
+{
+    uint32_t start = strict_om_get_uptime_ms(hw_ctx);
+    do {
+        if (strict_vspa_mbox1_try_recv(hw_ctx, msb, lsb) == 1) {
+            return 0;
+        }
+        vTaskDelay(1u);
+    } while (strict_om_get_uptime_ms(hw_ctx) - start < timeout_ms);
+    return -1;
+}
+
+static void strict_vspa_request_stop(void *hw_ctx)
+{
+    uint16_t seq = ++g_rt.vspa_bridge.vspa_seq;
+    uint32_t expected = la9310_vspa_mbox1_header(LA9310_VSPA_MBOX1_TAG_RESP,
+                                                LA9310_M4_VSPA_STATUS_OK, seq);
+    uint32_t cmd_msb, cmd_lsb, resp_msb, resp_lsb;
+    uint32_t start = strict_om_get_uptime_ms(hw_ctx);
+    int sent = 0;
+
+    la9310_vspa_mbox1_pack_cmd(LA9310_M4_VSPA_OP_STOP, seq, 0u, 0u, &cmd_msb, &cmd_lsb);
+    do {
+        if (!sent) {
+            sent = strict_vspa_mbox1_send(hw_ctx, cmd_msb, cmd_lsb) == 0;
+        }
+        if (strict_vspa_mbox1_try_recv(hw_ctx, &resp_msb, &resp_lsb) == 1 &&
+            sent && resp_msb == expected) {
+            return;
+        }
+        vTaskDelay(1u);
+    } while (strict_om_get_uptime_ms(hw_ctx) - start < STRICT_VSPA_STOP_TIMEOUT_MS);
+}
+
+static void strict_vspa_write_quiesce_regs(void *hw_ctx)
+{
+    struct vspa_regs *regs = (struct vspa_regs *)VSPA_BASE_ADDR;
+    uint32_t ctrl;
+
+    (void)hw_ctx;
+    NVIC_DisableIRQ(IRQ_VSPA);
+    OUT_32(&regs->vspa_irqen, 0u);
+    OUT_32(&regs->ext_go_ena, 0u);
+    OUT_32(&regs->axislv_goen0, 0u);
+    OUT_32(&regs->axislv_goen1, 0u);
+    ctrl = IN_32(&regs->vcpu_ctrl) & ~(STRICT_VSPA_CTRL_CLEAR | M4_VSPA_CTRL_WAKE_MASK);
+    OUT_32(&regs->vcpu_ctrl, ctrl);
+    OUT_32(&regs->dma_stat_abort, UINT32_MAX);
+    OUT_32(&regs->vcpu_ctrl, ctrl | STRICT_VSPA_RESET);
+    dsb();
+    OUT_32(&regs->vcpu_ctrl, ctrl);
+    OUT_32(&regs->dma_go_stat, UINT32_MAX);
+    OUT_32(&regs->axislv_flags0, UINT32_MAX);
+    OUT_32(&regs->axislv_flags1, UINT32_MAX);
+    OUT_32(&regs->vspa_status, VSPA_MBOX_MASK);
+    dsb();
+}
+
+static void strict_boot_disable_axiq(void *hw_ctx)
+{
+    (void)hw_ctx;
+    vAxiqLoopbackSet(false, 0u);
+    dsb();
+}
+
+static void strict_boot_cpu_relax(void *hw_ctx)
+{
+    (void)hw_ctx;
+    __asm__ volatile("nop");
+}
+
+static int strict_rtx_init_avi_boot(void *hw_ctx)
+{
+    static const m4_vspa_boot_quiesce_ops_t ops = {
+        .disable_axiq_loopback = strict_boot_disable_axiq,
+        .force_quiesce_regs = strict_vspa_write_quiesce_regs,
+        .read_quiesce_snap = strict_vspa_read_quiesce_snap,
+        .relax = strict_boot_cpu_relax
+    };
+    (void)hw_ctx; /* Register addresses are fixed on this chip. */
+    return m4_rtx_vspa_boot_quiesce(&ops, STRICT_VSPA_BOOT_QUIESCE_MAX_POLLS);
+}
+
+static int strict_vspa_force_quiesce_rtos(void *hw_ctx)
+{
+    uint32_t start;
+    strict_vspa_write_quiesce_regs(hw_ctx);
+    start = strict_om_get_uptime_ms(hw_ctx);
+    while (!strict_rtx_verify_vspa_quiescent(hw_ctx)) {
+        if (strict_om_get_uptime_ms(hw_ctx) - start >= STRICT_VSPA_STOP_TIMEOUT_MS) {
+            return M4_PROTO_ERR_IO;
+        }
+        vTaskDelay(1u);
+    }
+    return M4_PROTO_OK;
+}
+
+static int strict_rtx_init_avi_rtos(void *hw_ctx)
+{
+    strict_boot_disable_axiq(hw_ctx);
+    return strict_vspa_force_quiesce_rtos(hw_ctx);
+}
+
+static int strict_rtx_stop_vspa(void *hw_ctx)
+{
+    /* The running PHY clears HOST_GO and wakes on MBOX1. */
+    if (g_rt.rtx.vspa_state == M4_VSPA_STATE_ACTIVE) {
+        strict_vspa_request_stop(hw_ctx);
+    }
+    return strict_vspa_force_quiesce_rtos(hw_ctx);
+}
+
+/* SHM offsets are word-aligned. Check the complete bus footprint, including a partial tail. */
+static int strict_vspa_dmem_valid(uint32_t off, uint32_t len)
+{
+    return !(off & 3u) && off < LA9310_VSPA_VCPU_DMEM_SIZE && len != 0u &&
+           len <= LA9310_VSPA_VCPU_DMEM_SIZE - off &&
+           m4_no_pcie_is_addr_allowed(LA9310_VSPA_VCPU_DMEM_BASE + off, (len + 3u) & ~3u) == M4_POLICY_OK;
+}
+
+static int strict_vspa_dmem_write(void *hw_ctx, uint32_t off, const void *src, uint32_t len)
+{
+    const uint8_t *bytes = src;
+    (void)hw_ctx;
+    if (!strict_vspa_dmem_valid(off, len) || src == NULL) {
+        return -1;
+    }
+    volatile uint32_t *dst = (volatile uint32_t *)(LA9310_VSPA_VCPU_DMEM_BASE + off);
+    while (len != 0u) {
+        uint32_t count = len < 4u ? len : 4u;
+        uint32_t word = count < 4u ? *dst : 0u;
+        memcpy(&word, bytes, count);
+        *dst++ = word;
+        len -= count;
+        bytes += count;
+    }
+    dsb();
+    return 0;
+}
+
+static int strict_vspa_dmem_read(void *hw_ctx, uint32_t off, void *dst, uint32_t len)
+{
+    uint8_t *bytes = dst;
+    (void)hw_ctx;
+    if (!strict_vspa_dmem_valid(off, len) || dst == NULL) {
+        return -1;
+    }
+    volatile const uint32_t *src = (volatile const uint32_t *)(LA9310_VSPA_VCPU_DMEM_BASE + off);
+    while (len != 0u) {
+        uint32_t count = len < 4u ? len : 4u;
+        uint32_t word = *src++;
+        memcpy(bytes, &word, count);
+        len -= count;
+        bytes += count;
+    }
+    dsb();
+    return 0;
+}
+
 static int strict_proto_tx_write_cb(void * user_ctx, const uint8_t * data, size_t len)
 {
-    strict_vlink_rt_t * rt = (strict_vlink_rt_t *)user_ctx;
+    m4_vspa_phy_bridge_t *bridge = user_ctx;
+    strict_vlink_rt_t *rt = bridge->ops.hw_ctx;
     return m4_vlink_write_tx(&rt->vlink, data, len);
 }
 
-static int strict_proto_passthrough_cb(void * user_ctx, uint16_t seq, const uint8_t * rx_payload,
-                                       uint16_t rx_len, uint8_t * tx_payload, uint16_t tx_cap,
-                                       uint16_t * tx_len)
+static uint32_t strict_vspa_prepare_epoch(void *ctx, uint32_t host_flags, uint32_t flags)
 {
-    strict_vlink_rt_t * rt = (strict_vlink_rt_t *)user_ctx;
-    (void)seq;
-    return m4_om_agent_transform_payload(&rt->om, rx_payload, rx_len, tx_payload, tx_cap, tx_len);
+    strict_vlink_rt_t *rt = ctx;
+    return m4_rtx_ctrl_prepare_vlink_epoch(&rt->rtx, host_flags, STRICT_VSPA_BOOT_TIMEOUT_MS,
+                                           flags);
 }
 
 static int strict_boot_clock_handshake(void)
@@ -315,11 +530,28 @@ static int strict_boot_clock_handshake(void)
     return 0;
 }
 
+static void strict_resume_parked(strict_vlink_rt_t *rt)
+{
+    m4_proto_reset(&rt->proto);
+    if (m4_rtx_ctrl_init(&rt->rtx, &rt->rtx_ops) != M4_PROTO_OK) {
+        g_vlink_region.ring.ctrl.m4_flags =
+            m4_rtx_ctrl_compose_vlink_flags(&rt->rtx, rt->vlink.m4_flags);
+        dsb();
+        g_vlink_region.ring.ctrl.m4_state = (uint32_t)LA9310_VLINK_STATE_FAULT;
+        dsb();
+        return;
+    }
+    rt->vlink.m4_flags = strict_vspa_prepare_epoch(rt, g_vlink_region.ring.ctrl.host_flags,
+                                                  rt->vlink.m4_flags);
+    (void)m4_vlink_enter_parked(&rt->vlink);
+}
+
 static void vStrictVlinkProtoTask(void * pvParameters)
 {
     strict_vlink_rt_t * rt = (strict_vlink_rt_t *)pvParameters;
     struct ccsr_dcr * pxDcr = (struct ccsr_dcr *)DCR_BASE_ADDR;
 
+    rt->rtx_ops.init_avi = strict_rtx_init_avi_rtos;
     /*
      * Publish STRICT_READY and LA9310_HOST_START_DRIVER_INIT only after FreeRTOS
      * vTaskStartScheduler() has created the idle/timer tasks and started this task (W4).
@@ -337,70 +569,43 @@ static void vStrictVlinkProtoTask(void * pvParameters)
     for (;;) {
         uint32_t new_epoch = 0u;
         int ep_rc;
-        int did_work = 0;
 
         m4_om_agent_refresh(&rt->om, &rt->proto);
 
         ep_rc = m4_vlink_poll_epoch(&rt->vlink, &new_epoch);
         if (ep_rc == (int)M4_VLINK_EVT_RESET_PENDING) {
             int q_rc;
+            m4_vspa_bridge_on_session_reset(&rt->vspa_bridge);
             m4_proto_reset(&rt->proto);
             q_rc = m4_rtx_ctrl_quiesce(&rt->rtx);
+            rt->vlink.m4_flags = m4_rtx_ctrl_compose_vlink_flags(&rt->rtx, rt->vlink.m4_flags);
             (void)m4_vlink_enter_quiesced(&rt->vlink, (q_rc == M4_PROTO_OK) ? 1 : 0);
             vTaskDelay(pdMS_TO_TICKS(5u));
             continue;
         } else if (ep_rc == (int)M4_VLINK_EVT_PARK_REQ) {
+            m4_vspa_bridge_on_session_reset(&rt->vspa_bridge);
             m4_proto_reset(&rt->proto);
+            rt->vlink.m4_flags = m4_rtx_ctrl_compose_vlink_flags(&rt->rtx, rt->vlink.m4_flags);
             (void)m4_vlink_enter_parked(&rt->vlink);
-            did_work = 1;
             continue;
         } else if (ep_rc == (int)M4_VLINK_EVT_RESUME_REQ) {
-            m4_proto_reset(&rt->proto);
-            if (m4_rtx_ctrl_init(&rt->rtx, &rt->rtx_ops) != M4_PROTO_OK ||
-                m4_rtx_ctrl_is_vspa_quiescent(&rt->rtx) == 0) {
-                g_vlink_region.ring.ctrl.m4_flags &= ~LA9310_VLINK_M4_FLAG_VSPA_QUIESCENT;
-                g_vlink_region.ring.ctrl.m4_state = (uint32_t)LA9310_VLINK_STATE_FAULT;
-                dsb();
-                vTaskDelay(pdMS_TO_TICKS(5u));
-                continue;
-            }
-            (void)m4_vlink_enter_parked(&rt->vlink);
-            did_work = 1;
+            strict_resume_parked(rt);
             continue;
         } else if (ep_rc == (int)M4_VLINK_EVT_EPOCH) {
+            m4_vspa_bridge_on_session_reset(&rt->vspa_bridge);
             (void)m4_proto_set_session_epoch(&rt->proto, new_epoch);
-            did_work = 1;
         } else if (ep_rc < 0) {
+            m4_vspa_bridge_on_session_reset(&rt->vspa_bridge);
+            g_vlink_region.ring.ctrl.m4_flags =
+                m4_rtx_ctrl_compose_vlink_flags(&rt->rtx, rt->vlink.m4_flags);
+            dsb();
             vTaskDelay(pdMS_TO_TICKS(5u));
             continue;
         }
 
-        if (m4_vlink_is_active(&rt->vlink) != 0) {
-            size_t peeked;
-            size_t consumed = 0u;
-
-            if (m4_proto_has_pending_tx(&rt->proto) != 0) {
-                if (m4_proto_pump_tx(&rt->proto) == M4_PROTO_OK) {
-                    did_work = 1;
-                }
-            }
-
-            peeked = m4_vlink_peek_rx(&rt->vlink, rt->rx_buf, sizeof(rt->rx_buf));
-            if (peeked > 0u || m4_link_decoder_has_pending(&rt->proto.decoder) != 0 ||
-                m4_proto_has_pending_tx(&rt->proto) != 0) {
-                (void)m4_proto_feed_bytes_ex(&rt->proto, (peeked > 0u) ? rt->rx_buf : NULL,
-                                             peeked, &consumed);
-                if (consumed > 0u) {
-                    (void)m4_vlink_consume_rx(&rt->vlink, consumed);
-                    did_work = 1;
-                }
-            }
-
-            m4_vlink_update_status(&rt->vlink, rt->om.last_uptime_ms,
-                                   m4_proto_has_pending_tx(&rt->proto));
-        }
-
-        if (did_work == 0) {
+        if (!m4_vlink_is_active(&rt->vlink) ||
+            m4_vspa_bridge_service_vlink(&rt->vspa_bridge, &rt->vlink, rt->rx_buf,
+                                         sizeof(rt->rx_buf)) == 0u) {
             vTaskDelay(pdMS_TO_TICKS(1u));
         }
     }
@@ -426,10 +631,32 @@ void vApplicationMallocFailedHook(void)
     }
 }
 
+static int strict_init_protocol(void)
+{
+    const m4_om_agent_hooks_t om_hooks = {
+        .get_uptime_ms = strict_om_get_uptime_ms,
+        .get_temp_mc = strict_om_get_temp_mc
+    };
+    const m4_vspa_bridge_ops_t bridge_ops = {
+        .mbox1_send = strict_vspa_mbox1_send, .mbox1_try_recv = strict_vspa_mbox1_try_recv,
+        .dmem_write = strict_vspa_dmem_write, .dmem_read = strict_vspa_dmem_read,
+        .get_now_ms = strict_om_get_uptime_ms, .hw_ctx = &g_rt
+    };
+    const m4_proto_cfg_t proto_cfg = {.user_ctx = &g_rt.vspa_bridge};
+    int rc = m4_om_agent_init(&g_rt.om, &om_hooks);
+    if (rc != M4_PROTO_OK) {
+        return rc;
+    }
+    rc = m4_vspa_bridge_init(&g_rt.vspa_bridge, &g_rt.proto, &g_rt.om, &g_rt.rtx, &bridge_ops);
+    if (rc != M4_PROTO_OK) {
+        return rc;
+    }
+    return m4_proto_init_ex(&g_rt.proto, &proto_cfg, strict_proto_tx_write_cb,
+                            m4_vspa_bridge_async_submit_cb);
+}
+
 int main(void)
 {
-    m4_om_agent_hooks_t om_hooks;
-    m4_proto_cfg_t proto_cfg;
     uint32_t m4_flags;
     int gpio_ok;
     BaseType_t task_rc;
@@ -453,25 +680,18 @@ int main(void)
     memset(&g_rt.rtx_ops, 0, sizeof(g_rt.rtx_ops));
     g_rt.rtx_ops.init_dcs = strict_rtx_init_dcs;
     g_rt.rtx_ops.init_phytimer = strict_rtx_init_phytimer;
-    g_rt.rtx_ops.init_avi = strict_rtx_init_avi;
+    g_rt.rtx_ops.init_avi = strict_rtx_init_avi_boot;
     g_rt.rtx_ops.verify_vspa_quiescent = strict_rtx_verify_vspa_quiescent;
     g_rt.rtx_ops.quiesce_rf = strict_rtx_quiesce_rf;
+    g_rt.rtx_ops.start_vspa = strict_rtx_start_vspa;
+    g_rt.rtx_ops.stop_vspa = strict_rtx_stop_vspa;
+    g_rt.rtx_ops.wait_vspa_boot_mbox1 = strict_rtx_wait_vspa_boot_mbox1;
+    g_rt.rtx_ops.set_axiq_loopback = strict_rtx_set_axiq_loopback;
     if (m4_rtx_ctrl_init(&g_rt.rtx, &g_rt.rtx_ops) != M4_PROTO_OK) {
         goto fault_halt;
     }
 
-    memset(&om_hooks, 0, sizeof(om_hooks));
-    om_hooks.get_uptime_ms = strict_om_get_uptime_ms;
-    om_hooks.get_temp_mc = strict_om_get_temp_mc;
-    if (m4_om_agent_init(&g_rt.om, &om_hooks) != M4_PROTO_OK) {
-        goto fault_halt;
-    }
-
-    memset(&proto_cfg, 0, sizeof(proto_cfg));
-    proto_cfg.tx_cb = NULL;
-    proto_cfg.passthrough_cb = strict_proto_passthrough_cb;
-    proto_cfg.user_ctx = &g_rt;
-    if (m4_proto_init_ex(&g_rt.proto, &proto_cfg, strict_proto_tx_write_cb, NULL) != M4_PROTO_OK) {
+    if (strict_init_protocol() != M4_PROTO_OK) {
         goto fault_halt;
     }
 
@@ -481,17 +701,14 @@ int main(void)
         g_rt.vlink_hooks.set_busy = strict_vlink_set_busy;
     }
     g_rt.vlink_hooks.mem_barrier = strict_vlink_mem_barrier;
+    g_rt.vlink_hooks.pre_activate_cb = strict_vspa_prepare_epoch;
+    g_rt.vlink_hooks.hw_ctx = &g_rt;
 
-    m4_flags = LA9310_VLINK_M4_FLAG_NO_PCIE_RT | LA9310_VLINK_M4_FLAG_NO_MEMLOG |
-               LA9310_VLINK_M4_FLAG_NO_OUTBOUND | LA9310_VLINK_M4_FLAG_NO_MSI |
-               LA9310_VLINK_M4_FLAG_PARK_REBASE;
+    m4_flags = LA9310_VLINK_M4_BASE_STRICT_FLAGS;
     if (gpio_ok != 0) {
         m4_flags |= LA9310_VLINK_M4_FLAG_GPIO_HANDSHAKE;
     }
-    if (m4_rtx_ctrl_is_vspa_quiescent(&g_rt.rtx) != 0) {
-        m4_flags |= LA9310_VLINK_M4_FLAG_VSPA_QUIESCENT;
-    }
-    g_rt.m4_flags = m4_flags;
+    g_rt.m4_flags = m4_rtx_ctrl_compose_vlink_flags(&g_rt.rtx, m4_flags);
 
     /* Create FreeRTOS task and start scheduler; STRICT_READY is published inside running task. */
     task_rc = xTaskCreate(vStrictVlinkProtoTask, "vlink_proto", STRICT_VLINK_TASK_STACK_WORDS,
