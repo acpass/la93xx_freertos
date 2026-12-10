@@ -179,7 +179,6 @@ endif()
 if(STRICT_VLINK)
 SET(LA9310_SOURCES
     "${ProjDirPath}/../../FreeRTOS-Kernel/portable/GCC/ARM_CM4/port.c"
-    "${ProjDirPath}/../../FreeRTOS-Kernel/portable/MemMang/heap_2.c"
     "${ProjDirPath}/../../FreeRTOS-Kernel/list.c"
     "${ProjDirPath}/../../FreeRTOS-Kernel/queue.c"
     "${ProjDirPath}/../../FreeRTOS-Kernel/tasks.c"

@@ -6,16 +6,19 @@
 #ifndef __DCS_H__
 #define __DCS_H__
 
+#include "FreeRTOS.h"
+#include "la9310_dcs_api.h"
+
 /*
  * NLM: Only initializing the required ADC,
  * others have been kept disabled.
  */
 
-#define ADC_DAC_SYNC_RETRY            1000
-#define ADC_RST_SYNC_RETRY            1000
-#define ADC_POWERON_SYNC_RETRY        1000
-#define ADC_RDY_RETRY                 10000
-#define DAC_RDY_RETRY                 1000
+#define ADC_DAC_SYNC_RETRY            100000u
+#define ADC_RST_SYNC_RETRY            100000u
+#define ADC_POWERON_SYNC_RETRY        100000u
+#define ADC_RDY_RETRY                 100000u
+#define DAC_RDY_RETRY                 100000u
 
 /* ADC register */
 #define HSADC_ENCTL                   ( DCS_BASE_ADDR + 0xA0 )
@@ -64,7 +67,7 @@
 #define RO1_ADC_RST                   ( 0x1 << 2 )
 #define RO2_ADC_RST                   ( 0x1 << 3 )
 
-#define TX_DAC_POWERCTL               ( 0x1 << 0 )
+#define TX_DAC_POWERCTL               ( 1u << 0 )
 #define RX1_ADC_POWERCTL              ( 0x1 << 0 )
 #define RX2_ADC_POWERCTL              ( 0x1 << 1 )
 #define RO1_ADC_POWERCTL              ( 0x1 << 2 )
@@ -87,6 +90,9 @@
 #define DAC_OPM_POWERUP               0x3
 #define DAC_OPM_STNDBY                0x7
 #define DAC_SELIF_CTRL                ( 0x1 << 24 )
+#define DAC_EMAP_MASK                 ( 0xFu << 16 )
+#define DAC_GAIN_MASK                 ( 0xFu << 8 )
+#define DAC_GAIN_DEFAULT              ( 0x7u << 8 )
 
 #define HSDAC_STAT_RDY                ( 0x1 << 0 )
 #define RX1_ADC_STAT_RDY              ( 0x1 << 0 )
@@ -114,4 +120,7 @@ typedef enum AdcDacOPMConfig
     OPM_ENABLE,
     OPM_SLEEP,
 } AdcDacOPMConfig_t;
+
+BaseType_t xLa9310AdcDacClearGateReady( LA9310XcvrDCS_t dcs );
+
 #endif /*__DCS_H__*/

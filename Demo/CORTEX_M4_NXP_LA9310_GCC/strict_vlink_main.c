@@ -20,6 +20,8 @@
 #include "debug_console.h"
 #include "exceptions.h"
 #include "immap.h"
+#include "fsl_dspi.h"
+#include "m4_dspi_proxy.h"
 #include "la9310.h"
 #include "la9310_avi.h"
 #include "drivers/avi/la9310_avi_ds.h"
@@ -45,6 +47,7 @@
 #define STRICT_VLINK_GPIO_DATA_READY 18u
 #define STRICT_VLINK_GPIO_BUSY 19u
 #define STRICT_VLINK_TASK_STACK_WORDS 1024u
+#define STRICT_VLINK_ACTIVE_BURST_POLLS 4000u
 #define STRICT_VLINK_TASK_PRIO (tskIDLE_PRIORITY + 2u)
 #define STRICT_VLINK_DEFAULT_ADC_MASK 0x0Fu
 #define STRICT_VLINK_DEFAULT_DAC_MASK 0x01u
@@ -89,6 +92,7 @@ volatile la9310_vlink_region_t g_vlink_region
 /* Static caller-owned runtime structures (zero post-init heap allocation). */
 typedef struct {
     m4_vlink_adapter_t vlink;
+    m4_dspi_proxy_t dspi;
     m4_proto_ctx_t proto;
     m4_om_agent_t om;
     m4_rtx_ctrl_t rtx;
@@ -230,6 +234,19 @@ static int strict_rtx_init_dcs(void * hw_ctx)
                : -1;
 }
 
+/* LA9310RM pp. 528-529: comparator 19 drives RFCTL-4 (LNA1_EN, M15/GPIO11).
+ * The receive LNA stays disabled for both analog TX and digital loopback. */
+#define STRICT_LNA1_GPIO 11u
+static int strict_rtx_set_rfctl_tx(void *hw_ctx, int tx_enable)
+{
+    (void)hw_ctx;
+    vPhyTimerComparatorForce(PHY_TIMER_COMP_RFCTL_4, ePhyTimerComparatorOut0);
+    vPhyTimerComparatorForce(PHY_TIMER_COMP_CH5_TX_ALLOWED,
+                             tx_enable ? ePhyTimerComparatorOut1 : ePhyTimerComparatorOut0);
+    dsb();
+    return 0;
+}
+
 static int strict_rtx_init_phytimer(void * hw_ctx)
 {
     (void)hw_ctx;
@@ -239,7 +256,8 @@ static int strict_rtx_init_phytimer(void * hw_ctx)
     vPhyTimerComparatorForce(PHY_TIMER_COMP_CH1_RX_ALLOWED, ePhyTimerComparatorOut1);
     vPhyTimerComparatorForce(PHY_TIMER_COMP_CH3_RX_ALLOWED, ePhyTimerComparatorOut1);
     vPhyTimerComparatorForce(PHY_TIMER_COMP_CH4_RX_ALLOWED, ePhyTimerComparatorOut1);
-    vPhyTimerComparatorForce(PHY_TIMER_COMP_CH5_TX_ALLOWED, ePhyTimerComparatorOut1);
+    strict_rtx_set_rfctl_tx(hw_ctx, 0);
+    vGpioSetPinMuxSingle(STRICT_LNA1_GPIO, SET_MUX_NON_GPIO_MODE);
     return 0;
 }
 
@@ -270,6 +288,7 @@ static int strict_rtx_quiesce_rf(void * hw_ctx)
 {
     int dcs_ok;
 
+    strict_rtx_set_rfctl_tx(hw_ctx, 0);
     vPhyTimerReset();
     dcs_ok = (xDcsQuiesceAll() == pdPASS) ? 1 : 0;
     if (strict_rtx_verify_vspa_quiescent(hw_ctx) == 0) {
@@ -280,10 +299,12 @@ static int strict_rtx_quiesce_rf(void * hw_ctx)
 
 static int strict_rtx_set_axiq_loopback(void *hw_ctx, int enable)
 {
-    (void)hw_ctx;
+    if (!enable) {
+        strict_rtx_set_rfctl_tx(hw_ctx, 0);
+    }
     vAxiqLoopbackSet(enable != 0, enable != 0 ? SET_AXIQ_LOOPBACK_MASK_ALL : 0u);
     dsb();
-    return 0;
+    return enable ? strict_rtx_set_rfctl_tx(hw_ctx, 1) : 0;
 }
 
 static int strict_vspa_mbox1_try_recv(void *hw_ctx, uint32_t *msb, uint32_t *lsb)
@@ -550,6 +571,7 @@ static void vStrictVlinkProtoTask(void * pvParameters)
 {
     strict_vlink_rt_t * rt = (strict_vlink_rt_t *)pvParameters;
     struct ccsr_dcr * pxDcr = (struct ccsr_dcr *)DCR_BASE_ADDR;
+    uint32_t active_burst_polls = 0u;
 
     rt->rtx_ops.init_avi = strict_rtx_init_avi_rtos;
     /*
@@ -573,6 +595,9 @@ static void vStrictVlinkProtoTask(void * pvParameters)
         m4_om_agent_refresh(&rt->om, &rt->proto);
 
         ep_rc = m4_vlink_poll_epoch(&rt->vlink, &new_epoch);
+        if (ep_rc != (int)M4_VLINK_EVT_NONE) {
+            active_burst_polls = 0u;
+        }
         if (ep_rc == (int)M4_VLINK_EVT_RESET_PENDING) {
             int q_rc;
             m4_vspa_bridge_on_session_reset(&rt->vspa_bridge);
@@ -603,11 +628,20 @@ static void vStrictVlinkProtoTask(void * pvParameters)
             continue;
         }
 
-        if (!m4_vlink_is_active(&rt->vlink) ||
-            m4_vspa_bridge_service_vlink(&rt->vspa_bridge, &rt->vlink, rt->rx_buf,
-                                         sizeof(rt->rx_buf)) == 0u) {
-            vTaskDelay(pdMS_TO_TICKS(1u));
+        if (m4_vlink_is_active(&rt->vlink)) {
+            if (m4_vspa_bridge_service_vlink(&rt->vspa_bridge, &rt->vlink, rt->rx_buf,
+                                             sizeof(rt->rx_buf)) != 0u) {
+                active_burst_polls = STRICT_VLINK_ACTIVE_BURST_POLLS;
+                continue;
+            }
+            if (active_burst_polls > 0u) {
+                --active_burst_polls;
+                continue;
+            }
+        } else {
+            active_burst_polls = 0u;
         }
+        vTaskDelay(pdMS_TO_TICKS(1u));
     }
 }
 
@@ -622,17 +656,63 @@ void vApplicationStackOverflowHook(TaskHandle_t xTask, char * pcTaskName)
     }
 }
 
-void vApplicationMallocFailedHook(void)
+void vApplicationGetIdleTaskMemory(StaticTask_t **task, StackType_t **stack, uint32_t *words)
 {
-    g_vlink_region.ring.ctrl.m4_state = (uint32_t)LA9310_VLINK_STATE_FAULT;
+    static StaticTask_t idle_task;
+    static StackType_t idle_stack[configMINIMAL_STACK_SIZE];
+    *task = &idle_task;
+    *stack = idle_stack;
+    *words = configMINIMAL_STACK_SIZE;
+}
+
+void vApplicationGetTimerTaskMemory(StaticTask_t **task, StackType_t **stack, uint32_t *words)
+{
+    static StaticTask_t timer_task;
+    static StackType_t timer_stack[configTIMER_TASK_STACK_DEPTH];
+    *task = &timer_task;
+    *stack = timer_stack;
+    *words = configTIMER_TASK_STACK_DEPTH;
+}
+
+static uint32_t strict_dspi_read32(void *ctx, uint32_t offset)
+{
+    (void)ctx;
+    return in_dspile32((volatile uint32_t *)((uintptr_t)(DSPI_REG_BASE_ADDRESS) + offset));
+}
+
+static void strict_dspi_write32(void *ctx, uint32_t offset, uint32_t value)
+{
+    (void)ctx;
+    out_le32((volatile uint32_t *)((uintptr_t)(DSPI_REG_BASE_ADDRESS) + offset), value);
     dsb();
-    taskDISABLE_INTERRUPTS();
-    for (;;) {
-    }
+}
+
+static uint32_t strict_dspi_read_devdisr4(void *ctx)
+{
+    const struct ccsr_dcr *dcr = (const struct ccsr_dcr *)DCR_BASE_ADDR;
+    (void)ctx;
+    return IN_32(&dcr->ulDevdisr4);
+}
+
+static uint32_t strict_dspi_read_pmuxcr(void *ctx, uint8_t index)
+{
+    (void)ctx;
+    return readPMUX(index);
+}
+
+static void strict_dspi_mem_barrier(void *ctx)
+{
+    (void)ctx;
+    dsb();
 }
 
 static int strict_init_protocol(void)
 {
+    const m4_dspi_hw_ops_t dspi_ops = {
+        .dspi_read32 = strict_dspi_read32, .dspi_write32 = strict_dspi_write32,
+        .read_devdisr4 = strict_dspi_read_devdisr4, .read_pmuxcr = strict_dspi_read_pmuxcr,
+        .mem_barrier = strict_dspi_mem_barrier
+    };
     const m4_om_agent_hooks_t om_hooks = {
         .get_uptime_ms = strict_om_get_uptime_ms,
         .get_temp_mc = strict_om_get_temp_mc
@@ -651,6 +731,9 @@ static int strict_init_protocol(void)
     if (rc != M4_PROTO_OK) {
         return rc;
     }
+    rc = m4_dspi_proxy_init(&g_rt.dspi, &dspi_ops);
+    if (rc != M4_PROTO_OK) return rc;
+    m4_vspa_bridge_attach_dspi(&g_rt.vspa_bridge, &g_rt.dspi);
     return m4_proto_init_ex(&g_rt.proto, &proto_cfg, strict_proto_tx_write_cb,
                             m4_vspa_bridge_async_submit_cb);
 }
@@ -659,7 +742,8 @@ int main(void)
 {
     uint32_t m4_flags;
     int gpio_ok;
-    BaseType_t task_rc;
+    static StaticTask_t proto_task;
+    static StackType_t proto_stack[STRICT_VLINK_TASK_STACK_WORDS];
 
     vSocInit();
     xDebugConsoleInit((void *)UART_BASEADDR, EARLY_UART_CLOCK_FREQUENCY, UART_BAUDRATE);
@@ -687,6 +771,7 @@ int main(void)
     g_rt.rtx_ops.stop_vspa = strict_rtx_stop_vspa;
     g_rt.rtx_ops.wait_vspa_boot_mbox1 = strict_rtx_wait_vspa_boot_mbox1;
     g_rt.rtx_ops.set_axiq_loopback = strict_rtx_set_axiq_loopback;
+    g_rt.rtx_ops.set_rfctl_tx = strict_rtx_set_rfctl_tx;
     if (m4_rtx_ctrl_init(&g_rt.rtx, &g_rt.rtx_ops) != M4_PROTO_OK) {
         goto fault_halt;
     }
@@ -711,9 +796,8 @@ int main(void)
     g_rt.m4_flags = m4_rtx_ctrl_compose_vlink_flags(&g_rt.rtx, m4_flags);
 
     /* Create FreeRTOS task and start scheduler; STRICT_READY is published inside running task. */
-    task_rc = xTaskCreate(vStrictVlinkProtoTask, "vlink_proto", STRICT_VLINK_TASK_STACK_WORDS,
-                          &g_rt, STRICT_VLINK_TASK_PRIO, NULL);
-    if (task_rc != pdPASS) {
+    if (xTaskCreateStatic(vStrictVlinkProtoTask, "vlink_proto", STRICT_VLINK_TASK_STACK_WORDS,
+                          &g_rt, STRICT_VLINK_TASK_PRIO, proto_stack, &proto_task) == NULL) {
         goto fault_halt;
     }
 
