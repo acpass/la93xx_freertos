@@ -404,6 +404,8 @@ void * iLa9310AviHandle()
     return pAviHndlr;
 }
 
+/* The legacy queued mailbox interface owns dynamic queues and mutexes. */
+#if configSUPPORT_DYNAMIC_ALLOCATION
 void * iLa9310AviInit( void )
 {
     log_dbg( "%s: In\n\r", __func__ );
@@ -575,6 +577,8 @@ void iLa9310AviClose( void )
 close_err:
     log_dbg( "Close: No AviInit Interface Identified\n" );
 }
+
+#endif /* configSUPPORT_DYNAMIC_ALLOCATION */
 
 void iLa9310VspaInit( void )
 {

@@ -62,7 +62,7 @@ Set configCPU_CLOCK_HZ for 245760000
 #define configMINIMAL_STACK_SIZE          ((unsigned short)128)
 #define configISR_STACK_SIZE              (configMINIMAL_STACK_SIZE * 5)
 #ifdef LA9310_STRICT_VLINK
-#define configTOTAL_HEAP_SIZE             ((size_t)(12 * 1024))
+#define configTOTAL_HEAP_SIZE             ((size_t)0)
 #else
 #define configTOTAL_HEAP_SIZE             ((size_t)(24 * 1024))
 #endif
@@ -84,6 +84,8 @@ Set configCPU_CLOCK_HZ for 245760000
 #if defined(LA9310_DFE_APP) || defined(LA9310_STRICT_VLINK)
 #undef configCHECK_FOR_STACK_OVERFLOW
 #define configCHECK_FOR_STACK_OVERFLOW    1
+#endif
+#if defined(LA9310_DFE_APP) && !defined(LA9310_STRICT_VLINK)
 #undef configUSE_MALLOC_FAILED_HOOK
 #define configUSE_MALLOC_FAILED_HOOK      1
 #endif
@@ -103,7 +105,12 @@ Set configCPU_CLOCK_HZ for 245760000
 #define configAPPLICATION_PROVIDES_cOutputBuffer 1
 #endif
 
-#define configSUPPORT_DYNAMIC_ALLOCATION	1
+#ifdef LA9310_STRICT_VLINK
+#define configSUPPORT_STATIC_ALLOCATION   1
+#define configSUPPORT_DYNAMIC_ALLOCATION  0
+#else
+#define configSUPPORT_DYNAMIC_ALLOCATION  1
+#endif
 
 #define configUSE_QUEUE_SETS	1
 

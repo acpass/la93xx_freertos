@@ -17,7 +17,7 @@ OUTPUT_ARCH(arm)
 ENTRY(m4_startup)
 
 STACK_SIZE = 0x1000;
-HEAP_SIZE  = 0x200;
+HEAP_SIZE  = 0;
 
 MEMORY
 {
